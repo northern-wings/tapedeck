@@ -106,9 +106,11 @@ def triangle(p: QPainter, x: float, y: float, up: bool, color: str = AMBER):
 class Key(QAbstractButton):
     """A chunky deck key. Latching keys stay down and light a lamp."""
 
-    def __init__(self, text: str, latch: bool = False, primary: bool = False):
+    def __init__(self, text: str, latch: bool = False, primary: bool = False,
+                 small: bool = False):
         super().__init__()
-        self.primary = primary
+        self.primary, self.small = primary, small
+        self.accent = primary                # painted orange; may change while running
         self.setCheckable(latch)
         self.setFont(wide(13 if primary else 11))
         self.setText(text)
@@ -123,7 +125,7 @@ class Key(QAbstractButton):
     def sizeHint(self):
         w = QFontMetricsF(self.font()).horizontalAdvance(self.text())
         return QSize(int(w) + (60 if self.primary else 28) + (16 if self.isCheckable() else 0),
-                     44 if self.primary else 38)
+                     44 if self.primary else 30 if self.small else 38)
 
     def enterEvent(self, e):
         self.update()
@@ -138,7 +140,7 @@ class Key(QAbstractButton):
         down = self.isDown() or self.isChecked()
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         face, lip, ink = (KEY, CASE_LO, INK) if on else (KEY_OFF, "#b5ab95", "#77705f")
-        if self.primary and on:
+        if self.accent and on:
             face, lip, ink = ORANGE, "#7d260c", "#fff6e6"
         face = QColor(face)
         if on and self.underMouse() and not down:
@@ -150,7 +152,7 @@ class Key(QAbstractButton):
         p.setBrush(face.darker(107) if down else face)
         p.drawRoundedRect(cap, 5, 5)
         if self.hasFocus():
-            p.setPen(QPen(QColor(INK if not self.primary else "#fff6e6"), 1.5))
+            p.setPen(QPen(QColor(INK if not self.accent else "#fff6e6"), 1.5))
             p.setBrush(Qt.NoBrush)
             p.drawRoundedRect(cap.adjusted(2.5, 2.5, -2.5, -2.5), 3, 3)
         text = QRectF(cap)
@@ -172,6 +174,12 @@ class KeyCombo(QComboBox):
             self.addItem(label, value)
         self.setToolTip(tip)
         self.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+
+    def sizeHint(self):
+        return super().sizeHint() + QSize(18, 0)      # room for the arrow, so text isn't cut off
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
 
     def paintEvent(self, e):
         super().paintEvent(e)

@@ -296,6 +296,18 @@ def is_single_video(url: str) -> bool:
         (u.path == "/watch" and "v" in parse_qs(u.query)) or u.path.startswith("/shorts/"))
 
 
+def is_youtube_link(url: str) -> bool:
+    """A video, short, live stream or playlist on YouTube. Channels don't count."""
+    u = urlparse(url)
+    host = (u.hostname or "").removeprefix("www.").removeprefix("m.").removeprefix("music.")
+    if host == "youtu.be":
+        return len(u.path) > 1
+    query = parse_qs(u.query)
+    return host == "youtube.com" and (
+        (u.path == "/watch" and "v" in query) or (u.path == "/playlist" and "list" in query)
+        or re.match(r"/(shorts|live)/\w", u.path) is not None)
+
+
 def clean_links(text: str) -> list[str]:
     """Pull unique http(s) links out of pasted text. Bare youtube.com/... links work too."""
     found = []

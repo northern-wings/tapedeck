@@ -4,23 +4,27 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
 import threading
+from collections import Counter
 from pathlib import Path
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, QRectF, QSettings, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QFileDialog, QHBoxLayout, QLabel, QListView,
-    QMainWindow, QMessageBox, QPlainTextEdit, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget)
+    QMainWindow, QMessageBox, QPlainTextEdit, QStyle, QStyledItemDelegate, QSystemTrayIcon,
+    QVBoxLayout, QWidget)
 
 import engine as eng
 import theme as th
-from engine import Engine, Hardware, Options, clean_links, clock
+import updater as up
+from engine import Engine, Hardware, Options, clean_links, clock, is_youtube_link
 from speech import Speech, find_existing_models
 from speech_dialog import SpeechDialog
+from updater import VERSION, Updater
 from theme import Deck, Key, KeyCombo, Meter, Stepper, legend
 
-VERSION = "1.1"
 ICON = Path(__file__).parent / "assets" / "tapedeck.ico"
 
 
@@ -134,7 +138,8 @@ class QueueDelegate(QStyledItemDelegate):
 
 
 class Window(QMainWindow):
-    def __init__(self, settings: QSettings | None = None):
+    def __init__(self, settings: QSettings | None = None, live: bool = True):
+        """live=False builds the window without touching the GPU, clipboard, tray or network."""
         super().__init__()
         self.settings = settings or QSettings("Tapedeck", "Tapedeck")
         self.hw = Hardware()
@@ -145,14 +150,32 @@ class Window(QMainWindow):
         self.hw_ready = threading.Event()
         self.hw_shown = False
         self.update_result: str | None = None
-        self.setWindowTitle(f"Tapedeck {VERSION}")
-        self.resize(1080, 860)
-        self.setMinimumSize(1080, 720)
+        self.updater = Updater()
+        self.counted: set[int] = set()       # finished jobs already included in an alert
+        self.batch: Counter = Counter()      # results since the queue was last empty
+        self.last_title = ""
+        self.tray: QSystemTrayIcon | None = None
+        self._refresh_title = lambda n: self.setWindowTitle(
+            f"({n} ready) Tapedeck {VERSION}" if n else f"Tapedeck {VERSION}")
+        self._refresh_title(0)
+        self.resize(1160, 860)
+        self.setMinimumSize(1160, 720)
         self._build()
         self._load()
         self._refresh_options()
+        self.links.setFocus()
 
+        if not live:
+            return
         threading.Thread(target=self._detect, daemon=True).start()
+        QApplication.clipboard().dataChanged.connect(self._clipboard_changed)
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = QSystemTrayIcon(QIcon(str(ICON)), self)
+            self.tray.setToolTip("Tapedeck")
+            self.tray.activated.connect(lambda _: self._bring_up())
+            self.tray.messageClicked.connect(self._bring_up)
+            self.tray.show()
+        self.updater.check(manual=False)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(120)
@@ -176,7 +199,15 @@ class Window(QMainWindow):
         side = QVBoxLayout(panel)
         side.setContentsMargins(0, 0, 0, 0)
         side.setSpacing(8)
-        side.addWidget(legend("YouTube links"))
+        head = QHBoxLayout()
+        head.addWidget(legend("YouTube links"))
+        head.addStretch()
+        self.catch = Key("Catch copied links", latch=True, small=True)
+        self.catch.setToolTip("While this is on, any YouTube link you copy is added to the list below.\n"
+                              "Everything else you copy is ignored.")
+        self.catch.clicked.connect(self._catch_toggled)
+        head.addWidget(self.catch)
+        side.addLayout(head)
         self.links = QPlainTextEdit()
         self.links.setPlaceholderText("Paste links here, one per line")
         self.links.setAccessibleName("YouTube links")
@@ -235,8 +266,8 @@ class Window(QMainWindow):
         self.whisper_model = KeyCombo([], "Bigger models are more accurate and slower.")
         self.whisper_model.setAccessibleName("Speech model")
         self.language = KeyCombo(LANGUAGES, "Picking the language helps when a video opens with music.")
-        self.text_files = KeyCombo([("Timed text + subtitles", "txt,srt,stamps"),
-                                    ("Plain text + subtitles", "txt,srt"),
+        self.text_files = KeyCombo([("Timed text + .srt", "txt,srt,stamps"),
+                                    ("Plain text + .srt", "txt,srt"),
                                     ("Timed text (.txt)", "txt,stamps"), ("Plain text (.txt)", "txt"),
                                     ("Subtitles (.srt)", "srt")],
                                    "Timed text starts each line with when it was said, like [02:30].")
@@ -302,9 +333,16 @@ class Window(QMainWindow):
             lambda: [self.engine.retry(j) for j in self._targets({eng.FAILED, eng.CANCELED})])
         self.b_clear.clicked.connect(self.engine.clear_finished)
         self.b_update.clicked.connect(self._update)
+        self.alerts = Key("Alert when done", latch=True)
+        self.alerts.setToolTip("Show a Windows notification when everything in the list has finished.")
+        self.b_app = Key("Check for updates")
+        self.b_app.setToolTip("Look for a newer version of Tapedeck.")
+        self.b_app.clicked.connect(self._app_update)
         for b in (self.b_open, self.b_folder, self.b_cancel, self.b_retry, self.b_clear):
             row.addWidget(b)
         row.addStretch()
+        row.addWidget(self.alerts)
+        row.addWidget(self.b_app)
         row.addWidget(self.b_update)
         page.addLayout(row)
         self.status = QLabel("Checking your GPU...")
@@ -319,6 +357,8 @@ class Window(QMainWindow):
         self._set_folder(s.value("folder", str(home if home.is_dir() else Path.home())))
         {"mp4": self.mp4, "text": self.text}.get(s.value("fmt"), self.mp3).setChecked(True)
         self.transcript.setChecked(s.value("transcript", "") == "yes")
+        self.catch.setChecked(s.value("catch", "") == "yes")          # off until asked for
+        self.alerts.setChecked(s.value("alerts", "yes") == "yes")
         if saved := s.value("models_dir", ""):
             self.speech.models_dir = Path(saved)
         self._fill_models()
@@ -336,6 +376,8 @@ class Window(QMainWindow):
                            ("mp3_quality", self.mp3_quality.currentData()),
                            ("mode", self.mode.currentData()), ("browser", self.browser.currentData()),
                            ("height", self.height_box.currentData()),
+                           ("catch", "yes" if self.catch.isChecked() else ""),
+                           ("alerts", "yes" if self.alerts.isChecked() else "no"),
                            ("transcript", "yes" if self.transcript.isChecked() else ""),
                            ("models_dir", str(self.speech.models_dir)),
                            ("whisper_model", self.whisper_model.currentText()),
@@ -364,8 +406,10 @@ class Window(QMainWindow):
             w.setVisible(self.text.isChecked() or self.transcript.isChecked())
         self.height_box.setVisible(video)
         self.mode.setVisible(video)
-        self.go.setEnabled(bool(self.hw_shown and self.hw.ffmpeg and self.hw.ffprobe
-                                and clean_links(self.links.toPlainText())))
+        links = clean_links(self.links.toPlainText())
+        self.go.setEnabled(bool(self.hw_shown and self.hw.ffmpeg and self.hw.ffprobe and links
+                                and self.updater.state != up.INSTALLING))
+        self._refresh_title(len(links))
 
     # ---- hardware
 
@@ -468,6 +512,111 @@ class Window(QMainWindow):
         self.links.clear()
         self._save()
 
+    # ---- copied links
+
+    def _catch_toggled(self):
+        if self.catch.isChecked():
+            self._catch_text(QApplication.clipboard().text())
+
+    def _clipboard_changed(self):
+        # Ignore our own copies, so cutting a link out of the box doesn't put it straight back.
+        if self.catch.isChecked() and not QApplication.clipboard().ownsClipboard():
+            self._catch_text(QApplication.clipboard().text())
+
+    def _catch_text(self, text: str):
+        """Add copied text to the list, but only if it's nothing except YouTube links."""
+        if not text or len(text) > 20_000:
+            return
+        links = clean_links(text)
+        if not links or len(links) < len(set(text.split())) or not all(map(is_youtube_link, links)):
+            return
+        have = set(clean_links(self.links.toPlainText())) | {j.url for j in self.model.rows}
+        if new := [x for x in links if x not in have]:
+            self.links.appendPlainText("\n".join(new))
+
+    # ---- alerts
+
+    def _bring_up(self):
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _alert_when_done(self, active: int):
+        """Once the queue has emptied, sum up what finished. Stays quiet if you're already looking."""
+        for job in self.model.rows:
+            if job.state in (eng.DONE, eng.FAILED) and job.id not in self.counted:
+                self.counted.add(job.id)
+                self.batch[job.state] += 1
+                self.last_title = job.title
+        if active or self.engine.expanding or not self.batch:
+            return
+        done, failed = self.batch[eng.DONE], self.batch[eng.FAILED]
+        self.batch.clear()
+        if not self.alerts.isChecked() or self.isActiveWindow():
+            return
+        if done + failed == 1:
+            title, text = "Finished" if done else "Failed", self.last_title
+        else:
+            title = "All done" if not failed else "Finished with problems"
+            text = f"{done} ready" + (f", {failed} failed" if failed else "")
+        QApplication.alert(self)
+        if self.tray:
+            self.tray.showMessage(title, text[:200], QIcon(str(ICON)))
+
+    # ---- app updates
+
+    def _busy(self) -> bool:
+        return bool(self.engine.expanding or self.speech.busy()
+                    or any(j.state in eng.ACTIVE for j in self.engine.jobs))
+
+    def _app_update(self):
+        u = self.updater
+        if u.state == up.IDLE:
+            u.check(manual=True)
+        elif u.state == up.AVAILABLE:
+            if self._busy():
+                QMessageBox.information(self, "Tapedeck", "Let the current jobs finish, or cancel them, "
+                                                          "then install the update.")
+                return
+            box = QMessageBox(QMessageBox.Question, "Update Tapedeck",
+                              f"Install Tapedeck {u.version}? You have {VERSION}. "
+                              "Tapedeck restarts when it's done.",
+                              QMessageBox.Yes | QMessageBox.No, self)
+            box.setTextFormat(Qt.PlainText)
+            if u.notes:
+                box.setInformativeText(u.notes[:700])
+                box.findChild(QLabel, "qt_msgbox_informativelabel").setTextFormat(Qt.PlainText)
+            if box.exec() == QMessageBox.Yes:
+                u.install()
+        elif u.state == up.READY:
+            self._restart()
+
+    def _restart(self):
+        if self._busy():
+            return
+        self._save()
+        self.settings.sync()
+        up.restart()
+        self.close()
+
+    def _show_update_state(self):
+        u = self.updater
+        label = {up.CHECKING: "Checking...", up.AVAILABLE: f"Install v{u.version}",
+                 up.INSTALLING: u.note, up.READY: "Restart to update"}.get(u.state, "Check for updates")
+        working = u.state in (up.CHECKING, up.INSTALLING)
+        if (label, working) != (self.b_app.text(), not self.b_app.isEnabled()):
+            self.b_app.set_text(label)
+            self.b_app.setEnabled(not working)
+            self.b_app.accent = u.state in (up.AVAILABLE, up.READY)
+            self.b_app.update()
+            self._refresh_options()
+        if u.message:
+            text, u.message = u.message, ""
+            QMessageBox.information(self, "Tapedeck", text)
+        elif u.state == up.READY and not self._busy():
+            self._restart()
+
     def _selected(self) -> list:
         return [i.data(Qt.UserRole) for i in self.view.selectionModel().selectedIndexes()]
 
@@ -515,8 +664,10 @@ class Window(QMainWindow):
         if self.speech.changed.is_set():
             self.speech.changed.clear()
             self._fill_models()
-        self.b_files.setEnabled(bool(self.hw_shown and self.hw.ffmpeg))
-        self.b_speech.setEnabled(self.hw_shown)
+        free = self.updater.state != up.INSTALLING
+        self.b_files.setEnabled(bool(self.hw_shown and self.hw.ffmpeg and free))
+        self.b_speech.setEnabled(self.hw_shown and free)
+        self.b_update.setEnabled(self.b_update.text() == "Update yt-dlp" and free)
         self.model.sync()
         self.view.viewport().update()
         self._show_activity()
@@ -526,7 +677,7 @@ class Window(QMainWindow):
         bad = sum(j.state in (eng.FAILED, eng.CANCELED) for j in rows)
         self.b_open.setEnabled(any(j.path for j in picked[:1]))
         self.b_cancel.setEnabled(bool(self._targets(eng.ACTIVE)))
-        self.b_retry.setEnabled(bool(self._targets({eng.FAILED, eng.CANCELED})))
+        self.b_retry.setEnabled(free and bool(self._targets({eng.FAILED, eng.CANCELED})))
         self.b_cancel.setText("Cancel selected" if pick else "Cancel all")
         self.b_retry.setText("Retry selected" if pick else "Retry failed")
         self.b_clear.setEnabled(len(rows) > active)
@@ -542,9 +693,10 @@ class Window(QMainWindow):
             QMessageBox.information(self, "Tapedeck", self.engine.messages.popleft())
         if self.update_result:
             text, self.update_result = self.update_result, None
-            self.b_update.setEnabled(True)
             self.b_update.setText("Update yt-dlp")
             QMessageBox.information(self, "Tapedeck", text)
+        self._alert_when_done(active)
+        self._show_update_state()
 
     def _show_activity(self):
         """Drive the cassette and meters from what the queue is really doing."""
@@ -563,6 +715,11 @@ class Window(QMainWindow):
             self.deck.show_job("", "Ready", self._fmt().upper(), 0.0, False)
 
     def closeEvent(self, event):
+        if self.updater.state == up.INSTALLING:
+            QMessageBox.information(self, "Tapedeck", "An update is being installed. Tapedeck will restart "
+                                                      "by itself in a moment.")
+            event.ignore()
+            return
         if any(j.state in eng.ACTIVE for j in self.engine.jobs):
             answer = QMessageBox.question(self, "Tapedeck", "Jobs are still running. Quit and cancel them?")
             if answer != QMessageBox.Yes:
@@ -570,12 +727,29 @@ class Window(QMainWindow):
                 return
         self.timer.stop()
         self._save()
+        if self.tray:
+            self.tray.hide()
         self.speech.stop_all()
         self.engine.shutdown()
         event.accept()
 
 
+def selftest() -> int:
+    """Build the whole window without showing it. The updater runs this on a new version first."""
+    app = QApplication(sys.argv)
+    th.apply(app)
+    with tempfile.TemporaryDirectory() as folder:
+        window = Window(QSettings(os.path.join(folder, "test.ini"), QSettings.IniFormat), live=False)
+        window._show_activity()
+        window.grab()
+        del window
+    print("selftest ok", VERSION, flush=True)
+    return 0
+
+
 def main():
+    if "--selftest" in sys.argv:
+        sys.exit(selftest())
     if sys.stderr is None:       # started by pythonw: there's no console, so log errors to a file
         sys.stdout = sys.stderr = open(Path(__file__).with_name("tapedeck.log"), "w",
                                        encoding="utf-8", buffering=1)

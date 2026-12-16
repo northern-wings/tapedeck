@@ -43,6 +43,22 @@ try another model, or pick the language instead of detecting it.
 
 **Timed text** starts each line of the `.txt` with when it was said, like `[02:30]`.
 
+## Copied links and alerts
+
+- **Catch copied links** adds any YouTube link you copy to the list, from any app, so you can collect a
+  batch while you browse. It's off until you turn it on, and it ignores everything that isn't a YouTube link.
+- **Alert when done** shows a Windows notification when the whole list has finished, unless you're already
+  looking at Tapedeck.
+
+## Updating
+
+Tapedeck asks GitHub for a newer release when it starts. If there is one, the button at the bottom turns
+orange: click **Install**, and Tapedeck restarts on the new version. The download is checked against
+GitHub's checksum and test-started on your PC before any file is replaced. The files it replaced are kept
+in `update\previous`. To go back, close Tapedeck and copy them over the new ones.
+
+**Update yt-dlp** is separate. It updates the part that talks to YouTube.
+
 ## What the times mean
 
 **Download** covers reading the video page and downloading. **Convert** is the MP3 or MP4 step. **Wait**

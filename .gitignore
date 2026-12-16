@@ -1,5 +1,6 @@
 .venv/
 whisper/
+update/
 __pycache__/
 *.pyc
 *.log
