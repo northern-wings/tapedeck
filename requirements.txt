@@ -1,0 +1,3 @@
+yt-dlp[default,deno]
+requests
+PySide6-Essentials>=6.7

@@ -1,0 +1,9 @@
+.venv/
+whisper/
+__pycache__/
+*.pyc
+*.log
+.tapedeck-tmp/
+ffmpeg.exe
+ffprobe.exe
+*.bin

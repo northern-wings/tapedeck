@@ -1,2 +1,5 @@
-# Auto detect text files and perform LF normalization
 * text=auto
+# Windows needs CRLF line endings to run batch files reliably
+*.bat text eol=crlf
+*.ttf binary
+*.ico binary
